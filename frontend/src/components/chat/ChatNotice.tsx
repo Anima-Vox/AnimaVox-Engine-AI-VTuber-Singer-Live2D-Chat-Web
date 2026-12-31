@@ -13,8 +13,6 @@ export function ChatNotice({ notice, onRetry, onDismiss }: ChatNoticeProps) {
   const t = useT().notice;
   const isError = notice.kind === 'error';
   const text = t.reasons[notice.reason];
-  // 额度用完、登录过期时重试也没用，只留「关闭」
-  const canRetry = notice.reason !== 'quota_exceeded' && notice.reason !== 'unauthorized';
 
   return (
     <div
@@ -26,7 +24,8 @@ export function ChatNotice({ notice, onRetry, onDismiss }: ChatNoticeProps) {
     >
       <p className="min-w-0 flex-1">{isError ? t.failed(text) : text}</p>
       <div className="flex shrink-0 gap-2">
-        {canRetry ? (
+        {/* 重试也没用时（例如额度用完、对话已经不存在）只留「关闭」 */}
+        {notice.canRetry ? (
           <button
             type="button"
             onClick={onRetry}

@@ -175,6 +175,9 @@ export const NavRail = forwardRef<HTMLElement, NavRailProps>(function NavRail(
     <div
       ref={dockRef}
       onPointerEnter={handlePointerEnter}
+      // 鼠标原本停在刚消失的按钮上时（例如刚完成注册），浏览器不一定会送出 enter；
+      // 在上面一移动就补上，工具栏才不会打不开
+      onPointerMove={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
       onPointerDown={handlePointerDown}
     >

@@ -1,9 +1,8 @@
+import { MAX_MESSAGE_LENGTH } from '@shared';
 import clsx from 'clsx';
 import { useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useT } from '../../i18n';
 import { SendIcon, StopIcon } from '../common/icons';
-
-const MAX_LENGTH = 2000;
 
 interface ComposerProps {
   /** 输入框里的提示文字 */
@@ -61,7 +60,7 @@ export function Composer({ placeholder, isWaiting, disabled, onSend, onStop }: C
           ref={textareaRef}
           value={draft}
           rows={1}
-          maxLength={MAX_LENGTH}
+          maxLength={MAX_MESSAGE_LENGTH}
           disabled={disabled}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={handleKeyDown}

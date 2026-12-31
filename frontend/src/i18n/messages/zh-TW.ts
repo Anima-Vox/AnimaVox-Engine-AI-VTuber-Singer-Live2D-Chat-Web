@@ -76,7 +76,7 @@ export const zhTW: Messages = {
       timeout: '等了太久沒有回應，請稍後再試。',
       network: '連不上服務器，請檢查網絡或確認後端已經啟動。',
       invalid_response: '服務器返回的數據格式不對，請聯繫後端檢查。',
-      api_error: '請求沒有成功，請再試一次。',
+      api_error: '請求沒有成功，請重新整理頁面後再試。',
       model_unavailable: '模型暫時連不上，請稍後再試。',
       service_unstable: '服務器或網絡不穩定，請稍後再試。',
       quota_exceeded: '今天的對話額度已經用完，明天再來吧。',

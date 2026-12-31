@@ -42,8 +42,12 @@ interface AuthState {
 /** 帐号：登录状态与目前的用户（接口约定 v1 第三节） */
 export function createAuthStore() {
   return create<AuthState>()((set) => {
+    /** 每次登录、登出就加一；等请求回来后数字变了，代表已经不是同一次登录 */
+    let session = 0;
+
     /** 登录成功：之后每个请求都带上 token，并把它保存到浏览器 */
     function signIn(token: string, user: User) {
+      session += 1;
       setAuthToken(token);
       localStorage.setItem(TOKEN_KEY, token);
       set({ status: 'signed-in', user });
@@ -51,12 +55,20 @@ export function createAuthStore() {
 
     /** 登出：丢掉 token，回到登录页 */
     function signOut() {
+      session += 1;
       setAuthToken(null);
       localStorage.removeItem(TOKEN_KEY);
       set({ status: 'signed-out', user: null });
     }
 
-    // 任何请求回 UNAUTHORIZED（登录过期）时自动登出
+    /** 等请求完成；期间登出或换人登录就回 null，结果不能再套用 */
+    async function whileSignedIn<T>(pending: Promise<T>): Promise<{ result: T } | null> {
+      const started = session;
+      const result = await pending;
+      return started === session ? { result } : null;
+    }
+
+    // 目前的登录回 UNAUTHORIZED（登录过期）时自动登出
     setUnauthorizedHandler(signOut);
 
     return {
@@ -70,12 +82,18 @@ export function createAuthStore() {
           return;
         }
         setAuthToken(token);
+        const started = session;
         try {
-          set({ status: 'signed-in', user: await request('get', 'me', UserSchema) });
+          const user = await request('get', 'me', UserSchema);
+          if (started === session) {
+            set({ status: 'signed-in', user });
+          }
         } catch {
           // token 已失效时，上面的 signOut 已经把它清掉；
           // 其他失败（例如后端还没启动）保留 token，下次打开页面再确认
-          set({ status: 'signed-out' });
+          if (started === session) {
+            set({ status: 'signed-out' });
+          }
         }
       },
 
@@ -98,21 +116,31 @@ export function createAuthStore() {
 
       logout: async () => {
         // 请后端让这个 token 失效；就算请求没成功，这个浏览器也照样登出
-        await send('post', 'auth/logout').catch(() => undefined);
-        signOut();
+        if (await whileSignedIn(send('post', 'auth/logout').catch(() => undefined))) {
+          signOut();
+        }
       },
 
       rename: async (username) => {
-        set({ user: await request('patch', 'me', UserSchema, { json: { username } }) });
+        const done = await whileSignedIn(
+          request('patch', 'me', UserSchema, { json: { username } }),
+        );
+        if (done) {
+          set({ user: done.result });
+        }
       },
 
       withdrawConsent: async () => {
-        set({ user: await request('post', 'me/consent/withdraw', UserSchema) });
+        const done = await whileSignedIn(request('post', 'me/consent/withdraw', UserSchema));
+        if (done) {
+          set({ user: done.result });
+        }
       },
 
       deleteAccount: async (password) => {
-        await send('delete', 'me', { json: { password } });
-        signOut();
+        if (await whileSignedIn(send('delete', 'me', { json: { password } }))) {
+          signOut();
+        }
       },
     };
   });

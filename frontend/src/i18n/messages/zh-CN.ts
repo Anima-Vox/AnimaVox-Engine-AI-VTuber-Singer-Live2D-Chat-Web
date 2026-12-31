@@ -80,7 +80,7 @@ export const zhCN = {
       timeout: '等了太久没有回应，请稍后再试。',
       network: '连不上服务器，请检查网络或确认后端已经启动。',
       invalid_response: '服务器返回的数据格式不对，请联系后端检查。',
-      api_error: '请求没有成功，请再试一次。',
+      api_error: '请求没有成功，请刷新页面后再试。',
       model_unavailable: '模型暂时连不上，请稍后再试。',
       service_unstable: '服务器或网络不稳定，请稍后再试。',
       quota_exceeded: '今天的对话额度已经用完，明天再来吧。',

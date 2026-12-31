@@ -19,7 +19,7 @@ export function setAuthToken(value: string | null): void {
   token = value;
 }
 
-/** 后端回 UNAUTHORIZED（没登录或登录过期）时要做什么；authStore 设成「登出，回到登录页」 */
+/** 目前的 token 被后端回 UNAUTHORIZED（登录过期）时要做什么；authStore 设成「登出，回到登录页」 */
 export function setUnauthorizedHandler(handler: () => void): void {
   onUnauthorized = handler;
 }
@@ -36,22 +36,14 @@ const client = ky.create({
   timeout: 70_000,
   // 失败不自动重发，由用户按「重试」
   retry: 0,
-  hooks: {
-    beforeRequest: [
-      (request) => {
-        if (token) {
-          request.headers.set('Authorization', `Bearer ${token}`);
-        }
-      },
-    ],
-  },
 });
 
 /* ============================================================
  * 把各种失败统一转成 RequestError
  * ============================================================ */
 
-async function toRequestError(error: unknown): Promise<RequestError> {
+/** sentWith = 送出这个请求时用的 token */
+async function toRequestError(error: unknown, sentWith: string | null): Promise<RequestError> {
   // 用户按了「停止」，或切换对话时取消了请求
   if ((error as Error | undefined)?.name === 'AbortError') {
     return new RequestError('aborted');
@@ -63,11 +55,16 @@ async function toRequestError(error: unknown): Promise<RequestError> {
   if (error instanceof HTTPError) {
     const body = ApiErrorBodySchema.safeParse(await error.response.json().catch(() => null));
     if (body.success) {
-      const { code, reason, field } = body.data;
-      if (code === 'UNAUTHORIZED') {
+      const { code, reason, field, retryable } = body.data;
+      // 登出后才回来的旧请求不算：那时可能已经换另一个帐号登录
+      if (code === 'UNAUTHORIZED' && sentWith === token) {
         onUnauthorized();
       }
-      return new RequestError(SERVER_ERROR_CODES[code], reason, field);
+      return new RequestError(SERVER_ERROR_CODES[code], {
+        retryable,
+        ...(reason ? { reason } : {}),
+        ...(field ? { field } : {}),
+      });
     }
   }
   // 其余情况：请求根本没到后端（没开、断网），或回的不是约定的错误格式
@@ -95,10 +92,16 @@ export async function send(
   path: string,
   options: RequestOptions = {},
 ): Promise<Response> {
+  // 每个请求自动带上送出当下的 token
+  const sentWith = token;
   try {
-    return await client(path, { method, ...options });
+    return await client(path, {
+      method,
+      ...options,
+      headers: sentWith ? { Authorization: `Bearer ${sentWith}` } : {},
+    });
   } catch (error) {
-    throw await toRequestError(error);
+    throw await toRequestError(error, sentWith);
   }
 }
 

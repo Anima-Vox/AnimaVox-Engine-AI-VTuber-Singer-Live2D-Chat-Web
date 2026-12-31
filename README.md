@@ -20,8 +20,8 @@
 ---
 
 > **⚠️ 開發階段聲明**
-> 本倉庫目前是**第三版前端（AnimaVox 文字對話版）與帳號、對話保管已接好的後端（模型仍為 Mock）**（見下方[快速開始](#-快速開始-quick-start)）。接口約定見 [接口約定-v1.md](接口約定-v1.md)。第三版前端的說明見 [frontend/README.md](frontend/README.md)。
-> 真實 LLM、寄信服務、金鑰加密、語音管線（GPT-SoVITS TTS / STT）、長期記憶與 Live2D 渲染均未實作。下列產品願景與路線圖不代表已完成功能。
+> 本倉庫目前是**第三版前端（AnimaVox 文字對話版）與帳號、對話保管已接好的後端（預設使用 Mock 模型，填好 `backend/.env` 後改用千問）**（見下方[快速開始](#-快速開始-quick-start)）。接口約定見 [接口約定-v1.md](接口約定-v1.md)。第三版前端的說明見 [frontend/README.md](frontend/README.md)。
+> 真實 LLM（千問）與 SMTP 寄信的程式碼已接上，尚未在正式環境驗收。金鑰加密、語音管線（GPT-SoVITS TTS / STT）、長期記憶與 Live2D 渲染均未實作。下列產品願景與路線圖不代表已完成功能。
 > 歡迎透過 Issue 參與討論，或見下方[招募段落](#-招募同伴我們正在尋找開發夥伴-we-are-hiring)。
 >
 > **版本說明**：第一版為最初版本；第二版為以 Live2D 開源專案製作的引導版，已由第三版取代（加上 Codex 修正的存檔在 `feature/v2-codex-fixes`）；第三版為 AnimaVox 文字對話版，也就是目前的 `main`（本文件所描述）。
@@ -142,12 +142,12 @@ Phase 1 只做**文字對話版**，其餘全部移至 Phase 2：
 
 **已實作（本分支可運行）**
 *   **Frontend**: React 18 + Vite + TypeScript + Tailwind CSS + Zustand（Live2D 位置已預留，渲染器於 Phase 2 接入）
-*   **Backend**: Node.js ≥ 22.13 + Fastify + TypeScript + SQLite（Node 內建）：帳號、對話紀錄、每日額度；模型仍為 Mock
+*   **Backend**: Node.js ≥ 22.13 + Fastify + TypeScript + SQLite（Node 內建）：帳號、對話紀錄、每日額度；模型預設為 Mock，可用設定切換成千問
 *   **Shared**: Zod（接口約定 v1 的資料格式，前後端共用，位於 `packages/shared`）
 *   **測試**: Vitest（單元測試）+ Playwright（E2E，1280×720 / 1920×1080 / 2560×1440）
 
 **規劃導入**
-*   **Backend**: 真實 LLM 適配器（DeepSeek V4 Pro）、寄信服務、內容安全中間件
+*   **Backend**: 開源引擎用的 DeepSeek V4 Pro 適配器、內容安全中間件
 *   **Voice**: GPT-SoVITS（TTS，專屬音色）+ STT 服務（待定）
 
 ---
@@ -166,8 +166,8 @@ npm run dev
 `npm run dev` 会同时启动前端（5173）与后端（3001）。浏览器打开 <http://localhost:5173>，注册一个帐号就能开始聊天，不需要任何设定文件。
 
 - **帐号**：邮箱 + 密码 + 邮箱验证码，并设定用户名（佳尹与阿糯用它称呼你）。注册时要把说明滑到底，再选择是否同意对话用于训练本地模型；之后只能撤回，不能再开启。
-- **验证码**：还没接寄信服务，验证码会直接显示在注册页上，也会印在后端日志里。
-- **回复**：还没接真实模型，角色照演示台词回复。发送「模拟错误」可以查看出错提示与重试。
+- **验证码**：开发时直接显示在注册页上；没设定 `SMTP_HOST` 时也会印在后端日志里。
+- **回复**：默认照演示台词回复；要接千问与寄信，照 `backend/.env.example` 建一份 `backend/.env`。发送「模拟错误」可以查看出错提示与重试。
 - **对话记录**：由后端保管（SQLite，文件在 `backend/data/animavox.db`，不进 Git）。想清空全部资料，停掉后端后删除 `backend/data/` 即可。
 
 ### 界面
@@ -228,14 +228,14 @@ npm run format       # Prettier 格式化
 │       ├── routes/           # 接口：auth / me / conversations / chat / health
 │       ├── store.ts          # 全部 SQL
 │       ├── auth/             # 密码、token、寄验证码
-│       └── services/llm/     # 模型接口与 Mock 模型（演示台词）
+│       └── services/llm/     # 模型接口、千问适配器与 Mock 模型（演示台词）
 └── playwright.config.ts      # 端到端测试设定
 ```
 
 ### 后端接手边界
 
-- **接真实模型**：照 `backend/src/services/llm/types.ts` 的 `LlmAdapter` 再写一个适配器，在 `backend/src/server.ts` 换掉 `createMockAdapter()`。适配器会拿到 `characterId`、用户名与最近的对话；人设由它按 `characterId` 读取，人设文件不要放进仓库。
-- **接寄信服务**：照 `backend/src/auth/mailer.ts` 的 `Mailer` 再写一个，在 `server.ts` 换掉 `createConsoleMailer()`。
+- **换模型**：千问适配器是 `backend/src/services/llm/qwenAdapter.ts`，用 `LLM_PROVIDER` 切换。要接别的模型，照 `types.ts` 的 `LlmAdapter` 再写一个，加进 `backend/src/server.ts` 的 `createLlm()`。适配器会拿到 `characterId`、用户名与最近的对话；人设由它按 `characterId` 读取，人设文件不要放进仓库。
+- **寄信**：SMTP 版是 `backend/src/auth/smtpMailer.ts`，填 `SMTP_HOST` 就启用。
 - **改表结构**：在 `backend/migrations/` 新增 `002_说明.sql`，不要改已有的文件；后端启动时会自动套用。
 - **同步到主机**：改动推上 GitHub → 主机 `git pull` → `npm install` → 重启后端。
 - **尚未提供**：正式部署用的反向代理设定、Docker、流式回复。

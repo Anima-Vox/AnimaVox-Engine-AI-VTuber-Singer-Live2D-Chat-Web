@@ -306,8 +306,8 @@ export function AuthScreen({ status }: { status: AuthStatus }) {
   const [tab, setTab] = useState<Tab>('login');
 
   return (
-    <div className="grid min-h-full place-items-center overflow-y-auto bg-mist px-4 py-10">
-      <div className="w-full max-w-[27rem] overflow-hidden rounded-[1.25rem] border border-night bg-white">
+    <div className="flex h-full flex-col overflow-y-auto bg-mist px-4 py-10">
+      <div className="m-auto w-full max-w-[27rem] shrink-0 overflow-hidden rounded-[1.25rem] border border-night bg-white">
         <div className="flex flex-col items-center gap-3 bg-night px-6 pb-6 pt-7 text-center">
           <img
             src={logoUrl}

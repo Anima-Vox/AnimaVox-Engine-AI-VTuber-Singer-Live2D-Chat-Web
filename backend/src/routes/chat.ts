@@ -104,7 +104,14 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
       const reply = await askModel({
         characterId: input.characterId,
         username: user.username,
-        history: history.map(({ role, content }) => ({ role, content })),
+        // 角色的回复连同情绪、动作、表情一起带上，模型才看得到自己之前回的完整 JSON
+        history: history.map(({ role, content, emotion, action, expression }) => ({
+          role,
+          content,
+          emotion,
+          action,
+          expression,
+        })),
       });
 
       /* ---------- 7. 存下回复；真的存进去了才计入今天的额度 ---------- */

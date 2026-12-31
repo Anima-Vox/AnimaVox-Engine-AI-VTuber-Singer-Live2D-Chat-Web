@@ -116,3 +116,6 @@ frontend/e2e/.artifacts/
 test-results/
 playwright-report/
 .pw-browsers/
+
+# 部署用的执行档（Caddy 等）不进仓库
+deploy/*.exe

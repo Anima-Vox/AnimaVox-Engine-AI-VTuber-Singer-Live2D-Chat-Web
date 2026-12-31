@@ -1,0 +1,158 @@
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { BLOCKED_REPLY, createQwenAdapter } from './qwenAdapter';
+import { parseModelReply } from './replyParser';
+
+/** 假的千问接口：按顺序回传预先准备的回应，并记下每次送出的请求 */
+function fakeFetch(responses: { status: number; body: unknown }[]) {
+  const requests: Record<string, unknown>[] = [];
+  const impl = (async (_url: string, init: { body: string }) => {
+    requests.push(JSON.parse(init.body) as Record<string, unknown>);
+    const next = responses.shift() ?? { status: 500, body: 'no more' };
+    const text = typeof next.body === 'string' ? next.body : JSON.stringify(next.body);
+    return { status: next.status, text: async () => text };
+  }) as unknown as typeof fetch;
+  return { impl, requests };
+}
+
+function ok(content: string) {
+  return {
+    status: 200,
+    body: {
+      model: 'qwen3.8-flash',
+      choices: [{ message: { content }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 2650,
+        completion_tokens: 90,
+        prompt_tokens_details: { cached_tokens: 2048 },
+      },
+    },
+  };
+}
+
+function setup(responses: { status: number; body: unknown }[]) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'persona-'));
+  writeFileSync(path.join(dir, 'jiayin.txt'), '你是佳尹。\n═══ 长期记忆 ═══\n{{MEMORY}}\n');
+  const fetcher = fakeFetch(responses);
+  const adapter = createQwenAdapter({
+    apiKey: 'test-key',
+    baseUrl: 'https://example.invalid/v1',
+    model: 'qwen3.8-flash',
+    personaDir: dir,
+    personaFiles: { lijiaying: 'jiayin.txt', yuchengnuo: 'missing.txt' },
+    enableThinking: true,
+    reasoningEffort: 'low',
+    temperature: 0.7,
+    topP: 0.95,
+    maxTokens: 2048,
+    callLogPath: path.join(dir, 'llm_calls.jsonl'),
+    fetchImpl: fetcher.impl,
+  });
+  return { adapter, requests: fetcher.requests, logPath: path.join(dir, 'llm_calls.jsonl') };
+}
+
+const input = {
+  characterId: 'lijiaying' as const,
+  username: 'Ko',
+  history: [
+    { role: 'user' as const, content: '在吗' },
+    {
+      role: 'assistant' as const,
+      content: '在呀！',
+      emotion: 'happy',
+      action: 'wave',
+      expression: 'smile',
+    },
+    { role: 'user' as const, content: '今天好累' },
+  ],
+};
+
+describe('千问适配器', () => {
+  it('送出的参数与盲测相同，人设放最前面、记忆占位符清空，历史回复组回 JSON', async () => {
+    const { adapter, requests } = setup([
+      ok('{"emotion":"sad","action":"nod","expression":"neutral","text":"辛苦啦"}'),
+    ]);
+    const reply = await adapter.reply(input, new AbortController().signal);
+    expect(reply).toEqual({ emotion: 'sad', action: 'nod', expression: 'neutral', text: '辛苦啦' });
+    const body = requests[0] as { messages: { role: string; content: string }[] } & Record<
+      string,
+      unknown
+    >;
+    expect(body).toMatchObject({
+      model: 'qwen3.8-flash',
+      temperature: 0.7,
+      top_p: 0.95,
+      max_tokens: 2048,
+      stream: false,
+      enable_thinking: true,
+      reasoning_effort: 'low',
+    });
+    expect(body.messages[0]?.content.startsWith('你是佳尹。\n═══ 长期记忆 ═══')).toBe(true);
+    expect(body.messages[0]?.content.includes('{{MEMORY}}')).toBe(false);
+    expect(body.messages[0]?.content.includes('「Ko」')).toBe(true);
+    expect(body.messages[2]?.content).toBe(
+      '{"emotion":"happy","action":"wave","expression":"smile","text":"在呀！"}',
+    );
+  });
+
+  it('平台内容安全拦截时回固定台词，不让用户一直重试', async () => {
+    const { adapter } = setup([
+      {
+        status: 400,
+        body: '<400> InternalError.Algo.DataInspectionFailed: Input text data may contain inappropriate content.',
+      },
+    ]);
+    expect(await adapter.reply(input, new AbortController().signal)).toEqual(BLOCKED_REPLY);
+  });
+
+  it('5xx 自动重试一次；Key 错误回 MODEL_UNAVAILABLE；缺人设的角色回 MODEL_UNAVAILABLE', async () => {
+    const flaky = setup([{ status: 503, body: 'busy' }, ok('{"text":"嗯嗯"}')]);
+    expect((await flaky.adapter.reply(input, new AbortController().signal)).text).toBe('嗯嗯');
+    expect(flaky.requests.length).toBe(2);
+
+    const bad = setup([{ status: 401, body: 'Invalid API-key' }]);
+    await expect(bad.adapter.reply(input, new AbortController().signal)).rejects.toMatchObject({
+      code: 'MODEL_UNAVAILABLE',
+    });
+    await expect(
+      bad.adapter.reply({ ...input, characterId: 'yuchengnuo' }, new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' });
+  });
+
+  it('调用日志记下模型、用量与解析方式，但不写对话内容与 Key', async () => {
+    const { adapter, logPath } = setup([ok('```json\n{"text":"好呀"}\n```')]);
+    await adapter.reply(input, new AbortController().signal);
+    const log = readFileSync(logPath, 'utf8');
+    const entry = JSON.parse(log.trim()) as Record<string, unknown>;
+    expect(entry).toMatchObject({
+      ok: true,
+      model_returned: 'qwen3.8-flash',
+      parse_mode: 'tolerant',
+      usage: { input: 2650, output: 90, cached: 2048 },
+    });
+    expect(log.includes('今天好累')).toBe(false);
+    expect(log.includes('test-key')).toBe(false);
+  });
+});
+
+describe('回复解析', () => {
+  it('标准 JSON、代码块、台词里的引号、不合法的取值', () => {
+    expect(
+      parseModelReply('{"emotion":"happy","action":"wave","expression":"smile","text":"嗨"}').mode,
+    ).toBe('strict');
+    expect(parseModelReply('好的\n```json\n{"text":"嗨"}\n```').mode).toBe('tolerant');
+    expect(parseModelReply('{"emotion":"happy","text":"她说"加油"哦"}').reply?.text).toBe(
+      '她说"加油"哦',
+    );
+    expect(parseModelReply('{"emotion":"excited","action":"dance","text":"好耶"}').reply).toEqual({
+      emotion: 'neutral',
+      action: 'idle',
+      expression: 'neutral',
+      text: '好耶',
+    });
+    expect(parseModelReply('我是佳尹').mode).toBe('failed');
+    expect(parseModelReply('{"text":"   "}').mode).toBe('failed');
+  });
+});

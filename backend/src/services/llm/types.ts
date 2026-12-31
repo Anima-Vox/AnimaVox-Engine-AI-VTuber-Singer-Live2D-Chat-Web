@@ -14,8 +14,18 @@ export interface LlmInput {
   characterId: CharacterId;
   /** 用户名：角色用它称呼用户 */
   username: string;
-  /** 最近的对话，旧的在前；最后一条就是这次用户说的话 */
-  history: { role: 'user' | 'assistant'; content: string }[];
+  /**
+   * 最近的对话，旧的在前；最后一条就是这次用户说的话。
+   * 角色的回复另外带上 emotion / action / expression（数据库里有就带），
+   * 真实模型会把它们和 content 组回完整 JSON 交给模型，格式与盲测一致。
+   */
+  history: {
+    role: 'user' | 'assistant';
+    content: string;
+    emotion?: string | undefined;
+    action?: string | undefined;
+    expression?: string | undefined;
+  }[];
 }
 
 /**

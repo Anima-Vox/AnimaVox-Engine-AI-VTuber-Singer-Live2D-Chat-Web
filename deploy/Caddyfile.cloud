@@ -1,0 +1,22 @@
+# 云服务器用：把 chat.example.com 换成你的网域。
+# 先在网域的 DNS 加一笔 A 记录指到服务器的公网 IP，Caddy 启动后会自动申请 HTTPS 证书。
+# 放到 /etc/caddy/Caddyfile，然后 sudo systemctl reload caddy
+chat.example.com {
+	encode gzip
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3001
+	}
+
+	handle {
+		root * /opt/animavox/app/frontend/dist
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+}

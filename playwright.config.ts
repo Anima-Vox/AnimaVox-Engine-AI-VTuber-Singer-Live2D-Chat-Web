@@ -41,6 +41,13 @@ export default defineConfig({
   webServer: [
     {
       command: 'npm run dev:backend',
+      // 这几项优先于 backend/.env：测试固定用演示台词、不寄信，验证码随接口回传
+      env: {
+        NODE_ENV: 'development',
+        LLM_PROVIDER: 'mock',
+        SMTP_HOST: '',
+        DAILY_MESSAGE_LIMIT: '100',
+      },
       url: 'http://127.0.0.1:3001/api/health',
       reuseExistingServer: true,
       timeout: 120_000,

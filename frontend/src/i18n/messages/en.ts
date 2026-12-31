@@ -80,7 +80,7 @@ export const en: Messages = {
       network: "Can't reach the server. Check your network or make sure the backend is running.",
       invalid_response:
         'The server returned data in the wrong format. Please ask the backend team to check.',
-      api_error: "The request didn't go through. Please try again.",
+      api_error: "The request didn't go through. Please refresh the page and try again.",
       model_unavailable: "Can't reach the model right now. Please try again later.",
       service_unstable: 'The server or network is unstable. Please try again later.',
       quota_exceeded: "You've used up today's chat quota. Please come back tomorrow.",

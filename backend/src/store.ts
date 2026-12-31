@@ -1,4 +1,4 @@
-import type { Conversation, Message, User } from '@shared';
+import { MessageSchema, type Conversation, type Message, type User } from '@shared';
 import { nanoid } from 'nanoid';
 import { transaction, type Database } from './db/database';
 import type { ModelReply } from './services/llm/types';
@@ -89,21 +89,19 @@ function toConversation(row: ConversationRow): Conversation {
 }
 
 function toMessage(row: MessageRow): Message {
-  const message: Message = {
+  // 角色的回复另外存了模型回的完整 JSON，从里面取出情绪、动作、表情；
+  // 取值不在清单里的，由 MessageSchema 换成默认值
+  const reply = row.response_json ? (JSON.parse(row.response_json) as Partial<ModelReply>) : {};
+  return MessageSchema.parse({
     id: row.id,
     conversationId: row.conversation_id,
     role: row.role,
     content: row.content,
+    emotion: reply.emotion,
+    action: reply.action,
+    expression: reply.expression,
     createdAt: row.created_at,
-  };
-  // 角色的回复另外存了模型回的完整 JSON，从里面取出情绪、动作、表情
-  if (row.response_json) {
-    const reply = JSON.parse(row.response_json) as ModelReply;
-    message.emotion = reply.emotion;
-    message.action = reply.action;
-    message.expression = reply.expression;
-  }
-  return message;
+  });
 }
 
 /* ============================================================
@@ -289,30 +287,49 @@ export function touchConversation(
  * 用户消息的 id 就是前端送来的 clientMessageId；回复用 reply_to 记下它回的是哪一句
  * ============================================================ */
 
-/** 一个对话的全部消息，旧的在前 */
+/*
+ * 排列顺序：照提问的先后，每句话后面接着它的回复。
+ * 不能只看写入时间——前一句的回复可能比后一句更晚才写入（按停止后马上送下一句）。
+ * asked.rowid 是「这条回复所回的那句话」的写入顺序；用户自己的话就看自己的 rowid。
+ */
+const ASKED_ORDER = 'COALESCE(asked.rowid, messages.rowid)';
+const FROM_MESSAGES = `FROM messages LEFT JOIN messages AS asked
+  ON asked.user_id = messages.user_id AND asked.id = messages.reply_to`;
+
+/** 一个对话的全部消息：照提问的先后，每句话后面接着它的回复 */
 export function listMessages(db: Database, userId: string, conversationId: string): Message[] {
   const rows = db
     .prepare(
-      `SELECT * FROM messages WHERE user_id = ? AND conversation_id = ?
-       ORDER BY created_at ASC, rowid ASC`,
+      `SELECT messages.* ${FROM_MESSAGES}
+       WHERE messages.user_id = ? AND messages.conversation_id = ?
+       ORDER BY ${ASKED_ORDER} ASC, messages.reply_to IS NOT NULL ASC`,
     )
     .all(userId, conversationId) as unknown as MessageRow[];
   return rows.map(toMessage);
 }
 
-/** 最近 limit 条（旧的在前），给模型当上下文 */
-export function recentMessages(
+/**
+ * 回答某一句话时给模型的上下文：到那句话为止的最近 limit 条（旧的在前），最后一条就是那句话。
+ * 重试较早的一句时，不会把它之后的对话带进来。
+ */
+export function contextFor(
   db: Database,
-  userId: string,
-  conversationId: string,
-  limit: number,
+  input: { userId: string; conversationId: string; userMessageId: string; limit: number },
 ): Message[] {
   const rows = db
     .prepare(
-      `SELECT * FROM messages WHERE user_id = ? AND conversation_id = ?
-       ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      `SELECT messages.* ${FROM_MESSAGES}
+       WHERE messages.user_id = ? AND messages.conversation_id = ?
+         AND ${ASKED_ORDER} <= (SELECT rowid FROM messages WHERE user_id = ? AND id = ?)
+       ORDER BY ${ASKED_ORDER} DESC, messages.reply_to IS NOT NULL DESC LIMIT ?`,
     )
-    .all(userId, conversationId, limit) as unknown as MessageRow[];
+    .all(
+      input.userId,
+      input.conversationId,
+      input.userId,
+      input.userMessageId,
+      input.limit,
+    ) as unknown as MessageRow[];
   return rows.reverse().map(toMessage);
 }
 

@@ -6,7 +6,7 @@ import { EnvSchema } from './config/env';
 import { openDatabase, type Database } from './db/database';
 import { ApiError } from './errors';
 import { createMockAdapter } from './services/llm/mockAdapter';
-import type { LlmAdapter, ModelReply } from './services/llm/types';
+import type { LlmAdapter, LlmInput, ModelReply } from './services/llm/types';
 
 /**
  * 后端接口测试：用内存数据库建立整个应用，直接对它发请求（不占端口）。
@@ -116,6 +116,11 @@ function gatedModel() {
     waiting: () => waiters.length,
     release: () => waiters.forEach((resolve) => resolve()),
   };
+}
+
+/** 让已经送出的请求都跑到「等模型」这一步 */
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 50));
 }
 
 function count(sql: string, ...params: string[]): number {
@@ -306,21 +311,21 @@ describe('对话与回复', () => {
     expect(count('SELECT message_count AS n FROM usage_daily')).toBe(1);
   });
 
-  it('同一句话同时送了两次：只留一条回复、只计一次用量', async () => {
+  it('同一句话同时送了两次：只请模型一次、只留一条回复、只计一次用量', async () => {
+    await start({ DAILY_MESSAGE_LIMIT: '1' });
     const { token } = await register();
     const conversation = await newConversation(token);
-    // 两个请求都卡在「等模型」这一步，再一起放行
     const gate = gatedModel();
-    const both = Promise.all([
-      send(token, conversation.id, 'client-msg-0015', '你好'),
-      send(token, conversation.id, 'client-msg-0015', '你好'),
-    ]);
-    await vi.waitFor(() => expect(gate.waiting()).toBe(2));
+    const first = send(token, conversation.id, 'client-msg-0015', '你好');
+    await vi.waitFor(() => expect(gate.waiting()).toBe(1));
+    // 额度只剩这一句，第二个请求也不能被当成超过额度
+    const second = send(token, conversation.id, 'client-msg-0015', '你好');
+    await settle();
+    expect(gate.waiting()).toBe(1);
     gate.release();
 
-    const [first, second] = await both;
-    expect(first.statusCode).toBe(200);
-    expect(second.json().reply.id).toBe(first.json().reply.id);
+    expect((await first).statusCode).toBe(200);
+    expect((await second).json().reply.id).toBe((await first).json().reply.id);
     expect(count('SELECT COUNT(*) AS n FROM messages')).toBe(2);
     expect(count('SELECT message_count AS n FROM usage_daily')).toBe(1);
   });
@@ -407,6 +412,199 @@ describe('对话与回复', () => {
     expect((await send(token, conversation.id, 'client-msg-q005', '你好')).statusCode).toBe(200);
   });
 
+  it('同时送出多句也不能超过每日额度；失败的不占额度', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const gate = gatedModel();
+    const pending = [1, 2, 3, 4, 5].map((index) =>
+      send(token, conversation.id, `client-msg-p00${index}`, '你好'),
+    );
+    await vi.waitFor(() => expect(gate.waiting()).toBeGreaterThanOrEqual(3));
+    await settle();
+    gate.release();
+    const statuses = (await Promise.all(pending)).map((response) => response.statusCode);
+    expect(statuses.sort()).toEqual([200, 200, 200, 429, 429]);
+    expect(count('SELECT message_count AS n FROM usage_daily')).toBe(3);
+
+    // 隔天：模型失败的那几句不占额度，之后仍然可以送满 3 句
+    advance(86_400_000);
+    llm = createMockAdapter();
+    for (const index of [1, 2, 3]) {
+      const failed = await send(token, conversation.id, `client-msg-f00${index}`, '模拟错误');
+      expect(failed.statusCode).toBe(502);
+    }
+    for (const index of [1, 2, 3]) {
+      const sent = await send(token, conversation.id, `client-msg-g00${index}`, '你好');
+      expect(sent.statusCode).toBe(200);
+    }
+  });
+
+  it('跨过零点时，昨天还在等回复的那句不占今天的额度', async () => {
+    await start({ DAILY_MESSAGE_LIMIT: '1' });
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    // 北京时间 23:59:59 送出第一句，零点过后送第二句
+    vi.setSystemTime(new Date('2026-11-13T15:59:59.000Z'));
+    const gate = gatedModel();
+    const yesterday = send(token, conversation.id, 'client-msg-d001', '晚安');
+    await vi.waitFor(() => expect(gate.waiting()).toBe(1));
+    vi.setSystemTime(new Date('2026-11-13T16:00:01.000Z'));
+    const today = send(token, conversation.id, 'client-msg-d002', '早安');
+    await settle();
+    gate.release();
+
+    expect((await yesterday).statusCode).toBe(200);
+    expect((await today).statusCode).toBe(200);
+    expect(count("SELECT message_count AS n FROM usage_daily WHERE day = '2026-11-13'")).toBe(1);
+    expect(count("SELECT message_count AS n FROM usage_daily WHERE day = '2026-11-14'")).toBe(1);
+  });
+
+  it('同一个 clientMessageId 换了内容：回 INVALID_INPUT，不会回传旧的内容', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    await send(token, conversation.id, 'client-msg-c001', '你好');
+    const changed = await send(token, conversation.id, 'client-msg-c001', '再见');
+    expect(changed.statusCode).toBe(400);
+    expect(changed.json()).toMatchObject({ reason: 'INVALID_INPUT', field: 'clientMessageId' });
+    expect(count('SELECT COUNT(*) AS n FROM messages')).toBe(2);
+  });
+
+  it('前一句的回复晚到：记录仍照提问的先后排；重试时模型看到的最后一条就是那句话', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const seen: LlmInput[] = [];
+    let releaseFirst = () => {};
+    let secondFails = true;
+    llm = {
+      async reply(input) {
+        seen.push(input);
+        const text = input.history.at(-1)?.content;
+        if (text === '第一句') {
+          await new Promise<void>((resolve) => (releaseFirst = resolve));
+        } else if (secondFails) {
+          throw new Error('失败一次');
+        }
+        return { text: `回${text}`, emotion: 'happy', action: 'nod', expression: 'smile' };
+      },
+    };
+
+    // 第一句还在等，第二句就送到了，而且先失败；之后第一句的回复才写入
+    const first = send(token, conversation.id, 'client-msg-o001', '第一句');
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect((await send(token, conversation.id, 'client-msg-o002', '第二句')).statusCode).toBe(502);
+    releaseFirst();
+    await first;
+
+    secondFails = false;
+    expect((await send(token, conversation.id, 'client-msg-o002', '第二句')).statusCode).toBe(200);
+    expect(seen.at(-1)?.history.map((item) => item.content)).toEqual([
+      '第一句',
+      '回第一句',
+      '第二句',
+    ]);
+
+    const { messages } = (
+      await app.inject({
+        method: 'GET',
+        url: `/api/conversations/${conversation.id}/messages`,
+        headers: auth(token),
+      })
+    ).json() as { messages: { content: string }[] };
+    expect(messages.map((item) => item.content)).toEqual([
+      '第一句',
+      '回第一句',
+      '第二句',
+      '回第二句',
+    ]);
+  });
+
+  it('重试较早的一句：上下文只到那句话为止，不带入之后的对话', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const seen: LlmInput[] = [];
+    llm = {
+      async reply(input) {
+        seen.push(input);
+        if (seen.length === 1) {
+          throw new Error('失败一次');
+        }
+        return { text: '好', emotion: 'happy', action: 'nod', expression: 'smile' };
+      },
+    };
+    expect((await send(token, conversation.id, 'client-msg-r001', '第一句')).statusCode).toBe(502);
+    expect((await send(token, conversation.id, 'client-msg-r002', '第二句')).statusCode).toBe(200);
+    expect((await send(token, conversation.id, 'client-msg-r001', '第一句')).statusCode).toBe(200);
+    expect(seen[2]?.history.map((item) => item.content)).toEqual(['第一句']);
+  });
+
+  it('模型回了清单以外的情绪、动作、表情：换成默认值，文字保留；没有文字当成失败', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const strange: ModelReply = { text: '好', emotion: 'excited', action: 'fly', expression: '?' };
+    llm = { reply: async () => strange };
+    const expected = {
+      content: '好',
+      emotion: 'neutral',
+      action: 'idle',
+      expression: 'neutral',
+    };
+    const sent = await send(token, conversation.id, 'client-msg-e001', '你好');
+    expect(sent.json().reply).toMatchObject(expected);
+    const history = await app.inject({
+      method: 'GET',
+      url: `/api/conversations/${conversation.id}/messages`,
+      headers: auth(token),
+    });
+    expect(history.json().messages[1]).toMatchObject(expected);
+
+    llm = { reply: async () => ({ ...strange, text: '  ' }) };
+    const empty = await send(token, conversation.id, 'client-msg-e002', '在吗');
+    expect(empty.statusCode).toBe(502);
+    expect(empty.json()).toMatchObject({ code: 'MODEL_UNAVAILABLE', retryable: true });
+  });
+
+  it('时间到就回 SERVICE_UNSTABLE：不理会取消的模型晚点才给的回复不采用，也不扣额度', async () => {
+    await start({ LLM_TIMEOUT_MS: '20', DAILY_MESSAGE_LIMIT: '1' });
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    let finished = false;
+    llm = {
+      async reply() {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        finished = true;
+        return { text: '太晚了', emotion: 'happy', action: 'nod', expression: 'smile' };
+      },
+    };
+    const late = await send(token, conversation.id, 'client-msg-t001', '你好');
+    expect(late.statusCode).toBe(503);
+    expect(late.json()).toMatchObject({ code: 'SERVICE_UNSTABLE', retryable: true });
+    await vi.waitFor(() => expect(finished).toBe(true));
+    await settle();
+    expect(count("SELECT COUNT(*) AS n FROM messages WHERE role = 'assistant'")).toBe(0);
+    expect(count('SELECT COUNT(*) AS n FROM usage_daily')).toBe(0);
+
+    llm = createMockAdapter();
+    const retried = await send(token, conversation.id, 'client-msg-t001', '你好');
+    expect(retried.statusCode).toBe(200);
+  });
+
+  it('额度写入失败时，回复也不留下；重试成功后只计一次', async () => {
+    await start({ DAILY_MESSAGE_LIMIT: '1' });
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    db.exec(
+      `CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON usage_daily
+       BEGIN SELECT RAISE(ABORT, '写入失败'); END;`,
+    );
+    expect((await send(token, conversation.id, 'client-msg-w001', '你好')).statusCode).toBe(500);
+    expect(count("SELECT COUNT(*) AS n FROM messages WHERE role = 'assistant'")).toBe(0);
+
+    db.exec('DROP TRIGGER fail_usage;');
+    expect((await send(token, conversation.id, 'client-msg-w001', '你好')).statusCode).toBe(200);
+    expect(count('SELECT message_count AS n FROM usage_daily')).toBe(1);
+    expect((await send(token, conversation.id, 'client-msg-w002', '在吗')).statusCode).toBe(429);
+  });
+
   it('characterId 必填，而且要和对话的角色一致；不能动别人的对话', async () => {
     const { token } = await register();
     const conversation = await newConversation(token);
@@ -473,6 +671,24 @@ describe('帐号设定与训练同意', () => {
     expect(count('SELECT COUNT(*) AS n FROM messages WHERE training_allowed = 1')).toBe(0);
 
     await send(token, conversation.id, 'client-msg-0011', '还在吗');
+    expect(count('SELECT COUNT(*) AS n FROM messages WHERE training_allowed = 1')).toBe(0);
+  });
+
+  it('等模型回复时撤回同意：迟到的回复也不可用于训练', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const gate = gatedModel();
+    const pending = send(token, conversation.id, 'client-msg-0017', '你好');
+    await vi.waitFor(() => expect(gate.waiting()).toBe(1));
+    await app.inject({
+      method: 'POST',
+      url: '/api/me/consent/withdraw',
+      headers: auth(token),
+    });
+    gate.release();
+
+    expect((await pending).statusCode).toBe(200);
+    expect(count('SELECT COUNT(*) AS n FROM messages')).toBe(2);
     expect(count('SELECT COUNT(*) AS n FROM messages WHERE training_allowed = 1')).toBe(0);
   });
 

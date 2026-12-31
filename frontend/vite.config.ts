@@ -8,6 +8,12 @@ const sharedDir = path.resolve(
   '../packages/shared/src',
 );
 
+// Node 25 以上内建的 localStorage 会盖掉测试环境（jsdom）的那一个，单元测试要把它关掉；
+// 旧版 Node 没有这个选项
+const webStorageOff = process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
+  ? ['--no-experimental-webstorage']
+  : [];
+
 /** 前端的开发服务器（npm run dev）、打包（npm run build）与单元测试（npm test）设定 */
 export default defineConfig({
   plugins: [react()],
@@ -33,6 +39,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    poolOptions: { forks: { execArgv: webStorageOff } },
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
     restoreMocks: true,

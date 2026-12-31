@@ -120,6 +120,25 @@ export const DeleteMeRequestSchema = z.object({ password: z.string().min(1).max(
 /** 角色 id：lijiaying（李佳尹）或 yuchengnuo（羽澄糯）；有没有这个角色由后端检查 */
 export const CharacterIdSchema = z.string().min(1);
 
+/** 一句话最多几个字；前端输入框与后端检查用同一个数字 */
+export const MAX_MESSAGE_LENGTH = 4000;
+
+/**
+ * 情绪、动作、表情的合法取值（项目规格说明书 3.3，唯一来源）。
+ * 收到清单以外的值时，那一栏换成默认值，文字照样保留。
+ */
+export const EMOTIONS = [
+  'happy',
+  'surprised',
+  'sad',
+  'angry',
+  'shy',
+  'playful',
+  'neutral',
+] as const;
+export const ACTIONS = ['greeting', 'wave', 'nod', 'shake', 'head_tilt', 'idle'] as const;
+export const EXPRESSIONS = ['smile', 'frown', 'surprise', 'blush', 'neutral'] as const;
+
 export const ConversationSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -134,11 +153,15 @@ export const MessageSchema = z.object({
   role: z.enum(['user', 'assistant']),
   content: z.string(),
   /** 以下三项只有角色的回复（assistant）才有，留给 Live2D 与语音使用 */
-  emotion: z.string().optional(),
-  action: z.string().optional(),
-  expression: z.string().optional(),
+  emotion: z.enum(EMOTIONS).optional().catch('neutral'),
+  action: z.enum(ACTIONS).optional().catch('idle'),
+  expression: z.enum(EXPRESSIONS).optional().catch('neutral'),
   createdAt: z.string(),
 });
+
+/** 用户说的话、角色的回复：栏位相同，只是 role 固定 */
+export const UserMessageSchema = MessageSchema.extend({ role: z.literal('user') });
+export const ReplyMessageSchema = MessageSchema.extend({ role: z.literal('assistant') });
 
 /** GET /api/conversations?characterId=… */
 export const ConversationListQuerySchema = z.object({ characterId: CharacterIdSchema });
@@ -149,7 +172,7 @@ export const ConversationListResponseSchema = z.object({
 /** POST /api/conversations：开一个新对话 */
 export const CreateConversationRequestSchema = z.object({ characterId: CharacterIdSchema });
 
-/** GET /api/conversations/:id/messages */
+/** GET /api/conversations/:id/messages：照提问的先后，每句话后面接着它的回复 */
 export const MessageListResponseSchema = z.object({ messages: z.array(MessageSchema) });
 
 /**
@@ -165,13 +188,13 @@ export const SendMessageRequestSchema = z.object({
   conversationId: z.string().min(1),
   characterId: CharacterIdSchema,
   clientMessageId: z.string().min(8).max(64),
-  content: z.string().trim().min(1).max(4000),
+  content: z.string().trim().min(1).max(MAX_MESSAGE_LENGTH),
 });
 
 export const SendMessageResponseSchema = z.object({
   conversation: ConversationSchema,
-  userMessage: MessageSchema,
-  reply: MessageSchema,
+  userMessage: UserMessageSchema,
+  reply: ReplyMessageSchema,
 });
 
 /* ============================================================

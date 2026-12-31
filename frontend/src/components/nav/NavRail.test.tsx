@@ -46,6 +46,15 @@ describe('NavRail 工具栏', () => {
     expect(nav.dataset.expanded).toBe('false');
   });
 
+  it('漏接「进入」时，鼠标在上面移动也会展开；触控的移动不算', () => {
+    const { nav, hotzone } = renderNav();
+
+    fireEvent.pointerMove(hotzone, { pointerType: 'touch' });
+    expect(nav.dataset.expanded).toBe('false');
+    fireEvent.pointerMove(hotzone, { pointerType: 'mouse' });
+    expect(nav.dataset.expanded).toBe('true');
+  });
+
   it('收起前鼠标回来就取消收起', () => {
     const { nav, hotzone } = renderNav();
 

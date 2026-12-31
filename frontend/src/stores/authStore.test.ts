@@ -65,6 +65,73 @@ describe('authStore', () => {
     expect(localStorage.getItem('animavox.token')).toBe('saved');
   });
 
+  it('连续送出两次登录或注册：较早的那次晚点才成功，也不会盖掉后来的', async () => {
+    const other: User = { ...user, id: 'u2', username: '阿汶' };
+    for (const first of ['login', 'register'] as const) {
+      let finishFirst: (response: Response) => void = () => {};
+      let calls = 0;
+      vi.stubGlobal('fetch', () => {
+        calls += 1;
+        return calls === 1
+          ? new Promise<Response>((resolve) => (finishFirst = resolve))
+          : Promise.resolve(json(200, { token: 't2', user: other }));
+      });
+      const store = createAuthStore();
+      const pending =
+        first === 'login'
+          ? store.getState().login('a@example.com', 'password-123')
+          : store.getState().register({
+              email: 'a@example.com',
+              code: '123456',
+              password: 'password-123',
+              username: '小柯',
+              trainingConsent: false,
+            });
+      await vi.waitFor(() => expect(calls).toBe(1));
+      await store.getState().login('b@example.com', 'password-123');
+      finishFirst(json(200, { token: 't1', user }));
+      await pending;
+
+      expect(store.getState()).toMatchObject({ status: 'signed-in', user: { id: 'u2' } });
+      expect(localStorage.getItem('animavox.token')).toBe('t2');
+    }
+  });
+
+  it('登出换人后，前一个人迟到的结果不影响新登录的人', async () => {
+    const other: User = { ...user, id: 'u2', username: '阿汶' };
+    let next = { token: 't1', user };
+    const late: ((response: Response) => void)[] = [];
+    vi.stubGlobal('fetch', (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path === '/api/auth/login') {
+        return Promise.resolve(json(200, next));
+      }
+      if (path === '/api/auth/logout') {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      // 其余请求（改名、撤回同意）卡住，之后才回
+      return new Promise<Response>((resolve) => late.push(resolve));
+    });
+    const store = createAuthStore();
+    await store.getState().login('a@example.com', 'password-123');
+    const renaming = store.getState().rename('旧名字');
+    const withdrawing = store
+      .getState()
+      .withdrawConsent()
+      .catch(() => undefined);
+    await vi.waitFor(() => expect(late).toHaveLength(2));
+
+    await store.getState().logout();
+    next = { token: 't2', user: other };
+    await store.getState().login('b@example.com', 'password-123');
+    late[0]?.(json(200, { ...user, username: '旧名字' }));
+    late[1]?.(unauthorized());
+    await Promise.all([renaming, withdrawing]);
+
+    expect(store.getState()).toMatchObject({ status: 'signed-in', user: { id: 'u2' } });
+    expect(localStorage.getItem('animavox.token')).toBe('t2');
+  });
+
   it('注册时带上训练选择与说明版本', async () => {
     const seen = fakeBackend({
       'POST /api/auth/register': () =>

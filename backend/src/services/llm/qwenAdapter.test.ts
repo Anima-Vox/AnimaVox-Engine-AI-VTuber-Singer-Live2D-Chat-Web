@@ -176,12 +176,61 @@ describe('千问适配器', () => {
       attempts: 2,
     });
 
-    // 代号的栏位里放了一句话：不像代号，不记
-    const odd = setup([{ status: 400, body: { error: { code: '今天好累 今天好累' } } }]);
+    // 不认得的代号：就算长得像代号，也只记 other
+    const odd = setup([{ status: 400, body: { error: { code: 'HelloThere22' } } }]);
     await expect(odd.adapter.reply(input, new AbortController().signal)).rejects.toMatchObject({
       code: 'MODEL_UNAVAILABLE',
     });
-    expect(JSON.parse(readFileSync(odd.logPath, 'utf8'))).toMatchObject({ error_code: null });
+    expect(JSON.parse(readFileSync(odd.logPath, 'utf8'))).toMatchObject({ error_code: 'other' });
+  });
+
+  it('成功时平台的每个栏位都只记已知的值：放错地方的原话不会写进日志', async () => {
+    const content = '{"emotion":"happy","action":"nod","expression":"smile","text":"好呀"}';
+    const said = '今天好累 HelloThere22';
+    const wrong = setup([
+      {
+        status: 200,
+        body: {
+          id: said,
+          model: said,
+          choices: [{ message: { content }, finish_reason: said }],
+          usage: {
+            prompt_tokens: said,
+            completion_tokens: said,
+            prompt_tokens_details: { cached_tokens: said },
+          },
+        },
+      },
+    ]);
+    expect((await wrong.adapter.reply(input, new AbortController().signal)).text).toBe('好呀');
+    const log = readFileSync(wrong.logPath, 'utf8');
+    expect(log.includes('HelloThere22')).toBe(false);
+    expect(JSON.parse(log)).toMatchObject({
+      ok: true,
+      model_returned: 'other',
+      request_id: null,
+      finish_reason: 'other',
+      usage: { input: null, output: null, cached: null },
+    });
+
+    // 正常的编号与快照名照样记下来，向平台查问题、看模型有没有换版本时要用
+    const id = 'chatcmpl-3f2b8c1e-9a4d-4c6b-8e21-5d7f0a9b1c2d';
+    const usual = setup([
+      {
+        status: 200,
+        body: {
+          id,
+          model: 'qwen3.8-flash-2027-01-01',
+          choices: [{ message: { content }, finish_reason: 'stop' }],
+        },
+      },
+    ]);
+    await usual.adapter.reply(input, new AbortController().signal);
+    expect(JSON.parse(readFileSync(usual.logPath, 'utf8'))).toMatchObject({
+      request_id: id,
+      model_returned: 'qwen3.8-flash-2027-01-01',
+      finish_reason: 'stop',
+    });
   });
 });
 

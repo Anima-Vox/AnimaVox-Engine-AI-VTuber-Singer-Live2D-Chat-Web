@@ -563,6 +563,48 @@ describe('对话与回复', () => {
     expect(empty.json()).toMatchObject({ code: 'MODEL_UNAVAILABLE', retryable: true });
   });
 
+  it('时间到就回 SERVICE_UNSTABLE：不理会取消的模型晚点才给的回复不采用，也不扣额度', async () => {
+    await start({ LLM_TIMEOUT_MS: '20', DAILY_MESSAGE_LIMIT: '1' });
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    let finished = false;
+    llm = {
+      async reply() {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        finished = true;
+        return { text: '太晚了', emotion: 'happy', action: 'nod', expression: 'smile' };
+      },
+    };
+    const late = await send(token, conversation.id, 'client-msg-t001', '你好');
+    expect(late.statusCode).toBe(503);
+    expect(late.json()).toMatchObject({ code: 'SERVICE_UNSTABLE', retryable: true });
+    await vi.waitFor(() => expect(finished).toBe(true));
+    await settle();
+    expect(count("SELECT COUNT(*) AS n FROM messages WHERE role = 'assistant'")).toBe(0);
+    expect(count('SELECT COUNT(*) AS n FROM usage_daily')).toBe(0);
+
+    llm = createMockAdapter();
+    const retried = await send(token, conversation.id, 'client-msg-t001', '你好');
+    expect(retried.statusCode).toBe(200);
+  });
+
+  it('额度写入失败时，回复也不留下；重试成功后只计一次', async () => {
+    await start({ DAILY_MESSAGE_LIMIT: '1' });
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    db.exec(
+      `CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON usage_daily
+       BEGIN SELECT RAISE(ABORT, '写入失败'); END;`,
+    );
+    expect((await send(token, conversation.id, 'client-msg-w001', '你好')).statusCode).toBe(500);
+    expect(count("SELECT COUNT(*) AS n FROM messages WHERE role = 'assistant'")).toBe(0);
+
+    db.exec('DROP TRIGGER fail_usage;');
+    expect((await send(token, conversation.id, 'client-msg-w001', '你好')).statusCode).toBe(200);
+    expect(count('SELECT message_count AS n FROM usage_daily')).toBe(1);
+    expect((await send(token, conversation.id, 'client-msg-w002', '在吗')).statusCode).toBe(429);
+  });
+
   it('characterId 必填，而且要和对话的角色一致；不能动别人的对话', async () => {
     const { token } = await register();
     const conversation = await newConversation(token);

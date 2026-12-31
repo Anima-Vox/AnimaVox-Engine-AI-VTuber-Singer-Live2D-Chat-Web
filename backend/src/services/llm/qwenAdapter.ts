@@ -15,7 +15,7 @@ import type { LlmAdapter, LlmInput, ModelReply } from './types';
  * 人设直接读 Jayin_Li_Prompt.txt（与盲测同一份，SHA-256 b73dfe0c…），{{MEMORY}} 在 Phase 1 换成空字符串。
  *
  * 每次调用都在 LLM_CALL_LOG 追加一行 JSON（模型名、人设哈希、参数、用量、耗时、解析方式、错误代号），
- * 不论成功或失败都不写对话内容（对话已经在数据库里）。模型被平台原地升级时，靠这份日志对照前后差异。
+ * 不论成功或失败都不写对话内容（对话已经在数据库里）；平台回传的栏位只记已知的值。模型被平台原地升级时，靠这份日志对照前后差异。
  */
 
 export interface QwenAdapterOptions {
@@ -71,19 +71,69 @@ function isBlocked(status: number, body: string): boolean {
   return status === 400 && /inspection|inappropriate/i.test(body);
 }
 
-/**
- * 调用日志只记错误的「代号」，不记平台回传的正文或例外讯息：那些文字可能原样带着用户说的话。
- * 只收英文字母、数字与 . _ - 组成的短代号，例如 InvalidApiKey、ECONNREFUSED；其他一律不记。
- */
-function safeCode(value: unknown): string | null {
-  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9._-]{0,59}$/.test(value) ? value : null;
+/* ============================================================
+ * 调用日志：平台回传的文字都可能原样带着用户说的话，所以只记「已知的值」，
+ * 不在清单里的一律记成 other；想多记一种，就把它加进清单
+ * ============================================================ */
+
+/** 平台的错误代号（千问的 OpenAI 兼容接口） */
+const UPSTREAM_CODES = new Set([
+  'AccessDenied',
+  'Arrearage',
+  'DataInspectionFailed',
+  'InternalError',
+  'InvalidApiKey',
+  'InvalidParameter',
+  'ModelNotFound',
+  'RequestTimeOut',
+  'ServiceUnavailable',
+  'Throttling',
+  'Throttling.AllocationQuota',
+  'Throttling.RateQuota',
+  'context_length_exceeded',
+  'data_inspection_failed',
+  'insufficient_quota',
+  'internal_error',
+  'invalid_api_key',
+  'invalid_parameter_error',
+  'limit_requests',
+  'model_not_found',
+  'rate_limit_exceeded',
+]);
+
+/** 网络例外的代号（Node.js 与它内建的 fetch） */
+const NETWORK_CODES = new Set([
+  'CERT_HAS_EXPIRED',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+const FINISH_REASONS = new Set(['stop', 'length', 'content_filter', 'tool_calls']);
+
+/** 清单里有就照记；没有这一栏记 null；其他记 other */
+function known(value: unknown, list: ReadonlySet<string>): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return typeof value === 'string' && list.has(value) ? value : 'other';
 }
 
 /** 平台错误回应里的代号：{ error: { code } } 或 { code } */
 function upstreamCode(body: string): string | null {
   try {
     const data = JSON.parse(body) as { code?: unknown; error?: { code?: unknown } } | null;
-    return safeCode(data?.error?.code ?? data?.code);
+    return known(data?.error?.code ?? data?.code, UPSTREAM_CODES);
   } catch {
     return null;
   }
@@ -92,7 +142,29 @@ function upstreamCode(body: string): string | null {
 /** 网络例外的代号；fetch 会把真正的原因放在 cause 里 */
 function networkCode(error: unknown): string | null {
   const { code, cause } = (error ?? {}) as { code?: unknown; cause?: { code?: unknown } };
-  return safeCode(cause?.code ?? code);
+  return known(cause?.code ?? code, NETWORK_CODES);
+}
+
+/** 请求编号：向平台查问题时要用。只收 UUID（前面可以有 chatcmpl-），其他不记 */
+function requestId(value: unknown): string | null {
+  return typeof value === 'string' &&
+    /^(chatcmpl-)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+    ? value
+    : null;
+}
+
+/** 平台说它用了哪个模型：和要求的相同，或是千问的模型名（例如带日期的快照）才照记 */
+function modelName(value: unknown, requested: string): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return value === requested || (typeof value === 'string' && /^qwen[a-z0-9.-]{1,50}$/.test(value))
+    ? value
+    : 'other';
+}
+
+function tokenCount(value: unknown): number | null {
+  return typeof value === 'number' ? value : null;
 }
 
 function isTransient(status: number): boolean {
@@ -317,15 +389,15 @@ export function createQwenAdapter(options: QwenAdapterOptions): LlmAdapter & {
       writeLog({
         ...base,
         ok: parsed.reply !== null,
-        model_returned: data.model ?? null,
-        request_id: data.id ?? null,
-        finish_reason: choice?.finish_reason ?? null,
+        model_returned: modelName(data.model, options.model),
+        request_id: requestId(data.id),
+        finish_reason: known(choice?.finish_reason, FINISH_REASONS),
         parse_mode: parsed.mode,
         defaulted: parsed.defaulted,
         usage: {
-          input: data.usage?.prompt_tokens ?? null,
-          output: data.usage?.completion_tokens ?? null,
-          cached: data.usage?.prompt_tokens_details?.cached_tokens ?? null,
+          input: tokenCount(data.usage?.prompt_tokens),
+          output: tokenCount(data.usage?.completion_tokens),
+          cached: tokenCount(data.usage?.prompt_tokens_details?.cached_tokens),
         },
         attempts,
         latency_ms: Date.now() - started,

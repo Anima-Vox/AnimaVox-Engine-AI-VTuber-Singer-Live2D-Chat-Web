@@ -8,6 +8,7 @@ import {
 import type { FastifyPluginAsync } from 'fastify';
 import { assertCharacter, type CharacterId } from '../characters';
 import { parseBody, requireUser, type AppDeps } from '../context';
+import { transaction } from '../db/database';
 import { ApiError, invalidInput, notFound } from '../errors';
 import type { LlmInput, ModelReply } from '../services/llm/types';
 import {
@@ -52,12 +53,21 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
    */
   const inFlight = new Map<string, Waiting>();
 
-  /** 请模型回复。等太久回 SERVICE_UNSTABLE；其他失败一律回 MODEL_UNAVAILABLE */
+  /**
+   * 请模型回复。等太久回 SERVICE_UNSTABLE；其他失败一律回 MODEL_UNAVAILABLE。
+   * 时间到就不再等，并通知适配器取消；就算适配器不理会、之后才给回复，也不会采用。
+   */
   async function askModel(input: LlmInput): Promise<ModelReply> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), env.LLM_TIMEOUT_MS);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('timeout'));
+      }, env.LLM_TIMEOUT_MS);
+    });
     try {
-      const reply = await llm.reply(input, controller.signal);
+      const reply = await Promise.race([llm.reply(input, controller.signal), timeout]);
       if (!reply.text.trim()) {
         throw new ApiError('MODEL_UNAVAILABLE', '模型没有回出文字');
       }
@@ -105,19 +115,22 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
     if (!latestUser || !findConversation(db, user.id, conversation.id)) {
       throw notFound('这个对话已经被删除');
     }
+    // 回复与额度一起写入：任何一步失败就都不算，重试时才不会拿到没计入额度的回复
     const repliedAt = new Date().toISOString();
-    const isNewReply = insertReply(db, {
-      userId: user.id,
-      conversationId: conversation.id,
-      replyTo: userMessageId,
-      reply,
-      trainingAllowed: latestUser.trainingConsent,
-      now: repliedAt,
+    transaction(db, () => {
+      const isNewReply = insertReply(db, {
+        userId: user.id,
+        conversationId: conversation.id,
+        replyTo: userMessageId,
+        reply,
+        trainingAllowed: latestUser.trainingConsent,
+        now: repliedAt,
+      });
+      if (isNewReply) {
+        addUsage(db, user.id, day);
+        touchConversation(db, { userId: user.id, id: conversation.id, now: repliedAt });
+      }
     });
-    if (isNewReply) {
-      addUsage(db, user.id, day);
-      touchConversation(db, { userId: user.id, id: conversation.id, now: repliedAt });
-    }
   }
 
   return async (app) => {
@@ -167,19 +180,21 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
       /* ---------- 5. 第一次送：存下用户这句话（对话的第一句同时当标题，取前 24 个字） ---------- */
       if (!userMessage) {
         const isFirst = countUserMessages(db, user.id, conversation.id) === 0;
-        insertUserMessage(db, {
-          id: input.clientMessageId,
-          userId: user.id,
-          conversationId: conversation.id,
-          content: input.content,
-          trainingAllowed: user.trainingConsent,
-          now: now.toISOString(),
-        });
-        touchConversation(db, {
-          userId: user.id,
-          id: conversation.id,
-          now: now.toISOString(),
-          ...(isFirst ? { title: input.content.replace(/\s+/g, ' ').slice(0, 24) } : {}),
+        transaction(db, () => {
+          insertUserMessage(db, {
+            id: input.clientMessageId,
+            userId: user.id,
+            conversationId: conversation.id,
+            content: input.content,
+            trainingAllowed: user.trainingConsent,
+            now: now.toISOString(),
+          });
+          touchConversation(db, {
+            userId: user.id,
+            id: conversation.id,
+            now: now.toISOString(),
+            ...(isFirst ? { title: input.content.replace(/\s+/g, ' ').slice(0, 24) } : {}),
+          });
         });
         userMessage = findMessage(db, user.id, input.clientMessageId)!;
       }

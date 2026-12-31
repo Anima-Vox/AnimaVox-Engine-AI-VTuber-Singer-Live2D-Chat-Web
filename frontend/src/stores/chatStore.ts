@@ -28,6 +28,8 @@ interface ChatState {
   messages: Message[];
   status: ChatStatus;
   notice: ChatNotice | null;
+  /** 已经按了删除、还在等后端完成的对话：这段期间不能再打开 */
+  deletingIds: string[];
 
   /** 切换到某个角色：读出和 TA 的历史对话，并打开最近的一个 */
   openCharacter: (characterId: string) => Promise<void>;
@@ -99,15 +101,22 @@ export function createChatStore(api: ChatApi) {
       set({ notice: null });
     }
 
-    /** 最后一句话还没有回复时，提示可以重试 */
-    function remindIfUnanswered() {
-      const { characterId, messages, status } = get();
-      const last = messages.at(-1);
-      if (characterId && status === 'ready' && last?.role === 'user') {
-        showNotice({ kind: 'stopped', reason: 'unanswered', canRetry: true }, () =>
-          requestReply(characterId, last),
-        );
-      }
+    /**
+     * 记下目前的提示，回传「把它放回来」的函数。
+     * 别的操作失败时会暂时盖掉原本的提示；放回来时画面若已经不同，就只是清掉提示。
+     */
+    function rememberNotice(): () => void {
+      const { notice, messages } = get();
+      const retry = retryAction;
+      const seenView = view;
+      const lastId = messages.at(-1)?.id;
+      return () => {
+        const state = get();
+        const isSame =
+          seenView === view && state.status === 'ready' && state.messages.at(-1)?.id === lastId;
+        retryAction = isSame ? retry : null;
+        set({ notice: isSame ? notice : null });
+      };
     }
 
     /** 重新读对话列表（标题与排序在送出消息后会变）；回传列表，已经过期就回 null */
@@ -131,7 +140,14 @@ export function createChatStore(api: ChatApi) {
         // 读取期间用户可能已经切到别的对话（也可能切走又切回来）
         if (mine === view) {
           set({ messages, status: 'ready' });
-          remindIfUnanswered();
+          // 最后一句话还没有回复（上次失败或按了停止）：提示可以重试
+          const { characterId } = get();
+          const last = messages.at(-1);
+          if (characterId && last?.role === 'user') {
+            showNotice({ kind: 'stopped', reason: 'unanswered', canRetry: true }, () =>
+              requestReply(characterId, last),
+            );
+          }
         }
       } catch (error) {
         if (mine === view) {
@@ -191,6 +207,7 @@ export function createChatStore(api: ChatApi) {
 
     return {
       ...EMPTY,
+      deletingIds: [],
 
       openCharacter: async (characterId) => {
         const mine = leaveView();
@@ -202,7 +219,7 @@ export function createChatStore(api: ChatApi) {
           if (!conversations || mine !== view) {
             return;
           }
-          const latest = conversations[0];
+          const latest = conversations.find((item) => !get().deletingIds.includes(item.id));
           if (latest) {
             await showConversation(latest.id);
           } else {
@@ -226,14 +243,27 @@ export function createChatStore(api: ChatApi) {
         if (conversationId === get().conversationId && get().status !== 'ready') {
           return;
         }
+        // 正在删除的对话不能再打开
+        if (get().deletingIds.includes(conversationId)) {
+          return;
+        }
         await showConversation(conversationId);
       },
 
       deleteConversation: async (conversationId) => {
-        const { characterId } = get();
+        const { characterId, deletingIds } = get();
+        if (deletingIds.includes(conversationId)) {
+          return;
+        }
         const startedSession = session;
         // 期间登出、换人登录或切到别的角色，就不再动画面
         const isStale = () => startedSession !== session || get().characterId !== characterId;
+        const finish = () => {
+          if (startedSession === session) {
+            set({ deletingIds: get().deletingIds.filter((id) => id !== conversationId) });
+          }
+        };
+        set({ deletingIds: [...deletingIds, conversationId] });
 
         // 删的是目前打开的对话：先回到新对话
         if (conversationId === get().conversationId) {
@@ -242,16 +272,15 @@ export function createChatStore(api: ChatApi) {
         try {
           await api.deleteConversation(conversationId);
         } catch (error) {
+          finish();
           if (isStale()) {
             return;
           }
+          // 删除的提示会盖掉原本的提示（例如额度用完）：重试时先放回来，再删一次
+          const restoreNotice = rememberNotice();
           showNotice(toNotice(error), async () => {
-            hideNotice();
+            restoreNotice();
             await get().deleteConversation(conversationId);
-            // 删除的提示盖掉了「还没有回复」的提示，删成功后补回来
-            if (!get().notice) {
-              remindIfUnanswered();
-            }
           });
           // 可能是别的装置已经删掉了：以后端的列表为准
           if (characterId) {
@@ -259,8 +288,13 @@ export function createChatStore(api: ChatApi) {
           }
           return;
         }
+        finish();
         if (isStale()) {
           return;
+        }
+        // 等待期间又打开了它（例如切走角色再切回来）：回到新对话
+        if (get().conversationId === conversationId) {
+          get().startNewConversation();
         }
         // 马上从列表拿掉；更早送出的列表请求这时才回来也不算数，已删的不会再出现
         listing += 1;
@@ -305,7 +339,7 @@ export function createChatStore(api: ChatApi) {
         leaveView();
         session += 1;
         listing += 1;
-        set(EMPTY);
+        set({ ...EMPTY, deletingIds: [] });
       },
     };
   });

@@ -42,7 +42,7 @@ interface AuthState {
 /** 帐号：登录状态与目前的用户（接口约定 v1 第三节） */
 export function createAuthStore() {
   return create<AuthState>()((set) => {
-    /** 每次登录、登出就加一；等请求回来后数字变了，代表已经不是同一次登录 */
+    /** 每次送出登录或注册、登录成功、登出就加一；等请求回来后数字变了，代表结果已经过时 */
     let session = 0;
 
     /** 登录成功：之后每个请求都带上 token，并把它保存到浏览器 */
@@ -61,8 +61,17 @@ export function createAuthStore() {
       set({ status: 'signed-out', user: null });
     }
 
-    /** 等请求完成；期间登出或换人登录就回 null，结果不能再套用 */
-    async function whileSignedIn<T>(pending: Promise<T>): Promise<{ result: T } | null> {
+    /** 送出登录或注册：较早送出的那一次就算晚点才成功，也不能盖掉后来的 */
+    async function signInWith(path: 'auth/login' | 'auth/register', json: unknown) {
+      session += 1;
+      const done = await whileCurrent(request('post', path, AuthResponseSchema, { json }));
+      if (done) {
+        signIn(done.result.token, done.result.user);
+      }
+    }
+
+    /** 等请求完成；期间登出、换人登录或又送出一次登录就回 null，结果不能再套用 */
+    async function whileCurrent<T>(pending: Promise<T>): Promise<{ result: T } | null> {
       const started = session;
       const result = await pending;
       return started === session ? { result } : null;
@@ -100,45 +109,33 @@ export function createAuthStore() {
       requestEmailCode: (email) =>
         request('post', 'auth/email-code', EmailCodeResponseSchema, { json: { email } }),
 
-      register: async (input) => {
-        const { token, user } = await request('post', 'auth/register', AuthResponseSchema, {
-          json: { ...input, noticeVersion: NOTICE_VERSION },
-        });
-        signIn(token, user);
-      },
+      register: (input) => signInWith('auth/register', { ...input, noticeVersion: NOTICE_VERSION }),
 
-      login: async (email, password) => {
-        const { token, user } = await request('post', 'auth/login', AuthResponseSchema, {
-          json: { email, password },
-        });
-        signIn(token, user);
-      },
+      login: (email, password) => signInWith('auth/login', { email, password }),
 
       logout: async () => {
         // 请后端让这个 token 失效；就算请求没成功，这个浏览器也照样登出
-        if (await whileSignedIn(send('post', 'auth/logout').catch(() => undefined))) {
+        if (await whileCurrent(send('post', 'auth/logout').catch(() => undefined))) {
           signOut();
         }
       },
 
       rename: async (username) => {
-        const done = await whileSignedIn(
-          request('patch', 'me', UserSchema, { json: { username } }),
-        );
+        const done = await whileCurrent(request('patch', 'me', UserSchema, { json: { username } }));
         if (done) {
           set({ user: done.result });
         }
       },
 
       withdrawConsent: async () => {
-        const done = await whileSignedIn(request('post', 'me/consent/withdraw', UserSchema));
+        const done = await whileCurrent(request('post', 'me/consent/withdraw', UserSchema));
         if (done) {
           set({ user: done.result });
         }
       },
 
       deleteAccount: async (password) => {
-        if (await whileSignedIn(send('delete', 'me', { json: { password } }))) {
+        if (await whileCurrent(send('delete', 'me', { json: { password } }))) {
           signOut();
         }
       },

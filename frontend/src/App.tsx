@@ -40,6 +40,7 @@ export function App() {
 
   const authStatus = useAuthStore((state) => state.status);
   const restoreAuth = useAuthStore((state) => state.restore);
+  const userId = useAuthStore((state) => state.user?.id ?? null);
   const isSignedIn = authStatus === 'signed-in';
 
   const chat = useChatStore();
@@ -57,16 +58,18 @@ export function App() {
     document.documentElement.lang = locale;
   }, [locale]);
 
-  // 登录后（或切换角色时）读出这个角色的历史对话；
-  // 登出后清空对话并关掉二级页面，下一位登录的人从主页开始
+  // 登录的人变了（登录、登出、换人）：先清空对话并关掉二级页面，下一位登录的人从主页开始
   useEffect(() => {
-    if (isSignedIn) {
+    clearChat();
+    setPanel(null);
+  }, [userId, clearChat]);
+
+  // 登录后（或切换角色时）读出这个角色的历史对话
+  useEffect(() => {
+    if (userId) {
       void openCharacter(activeCharacterId);
-    } else {
-      clearChat();
-      setPanel(null);
     }
-  }, [isSignedIn, activeCharacterId, openCharacter, clearChat]);
+  }, [userId, activeCharacterId, openCharacter]);
 
   // 二级页面开着时，模糊层下的主页点不到、Tab 也走不进去，读屏软件也跳过
   useEffect(() => {
@@ -141,6 +144,7 @@ export function App() {
               character={character}
               conversations={chat.conversations}
               activeId={chat.conversationId}
+              deletingIds={chat.deletingIds}
               // 点选对话或新对话后回到聊天；删除对话不关闭
               onNew={() => {
                 chat.startNewConversation();

@@ -11,6 +11,8 @@ interface ConversationsPanelProps {
   character: CharacterProfile;
   conversations: Conversation[];
   activeId: string | null;
+  /** 已经按了删除、还在等后端完成的对话 */
+  deletingIds: readonly string[];
   onNew: () => void;
   onSelect: (conversationId: string) => void;
   onDelete: (conversationId: string) => void;
@@ -19,12 +21,13 @@ interface ConversationsPanelProps {
 interface ItemProps {
   conversation: Conversation;
   isActive: boolean;
+  isDeleting: boolean;
   onSelect: () => void;
   onDelete: () => void;
 }
 
-/** 一条历史对话；删除需要再确认一次，4 秒内没确认就复原 */
-function ConversationItem({ conversation, isActive, onSelect, onDelete }: ItemProps) {
+/** 一条历史对话；删除需要再确认一次，4 秒内没确认就复原。删除完成前变淡，不能再点 */
+function ConversationItem({ conversation, isActive, isDeleting, onSelect, onDelete }: ItemProps) {
   const t = useT().conversations;
   const [confirming, setConfirming] = useState(false);
 
@@ -38,13 +41,16 @@ function ConversationItem({ conversation, isActive, onSelect, onDelete }: ItemPr
 
   return (
     <li
+      aria-busy={isDeleting}
       className={clsx(
         'group flex items-center gap-1 rounded-xl pr-1.5 transition-colors',
         isActive ? 'bg-signal-soft' : 'hover:bg-mist',
+        isDeleting && 'opacity-50',
       )}
     >
       <button
         type="button"
+        disabled={isDeleting}
         onClick={onSelect}
         aria-current={isActive ? 'true' : undefined}
         className="flex min-w-0 flex-1 items-baseline gap-3 py-2.5 pl-3.5 text-left"
@@ -56,7 +62,7 @@ function ConversationItem({ conversation, isActive, onSelect, onDelete }: ItemPr
           {formatSidebarTime(conversation.updatedAt, t.yesterday)}
         </time>
       </button>
-      {confirming ? (
+      {isDeleting ? null : confirming ? (
         <button
           type="button"
           onClick={onDelete}
@@ -85,6 +91,7 @@ export function ConversationsPanel({
   character,
   conversations,
   activeId,
+  deletingIds,
   onNew,
   onSelect,
   onDelete,
@@ -115,6 +122,7 @@ export function ConversationsPanel({
             key={conversation.id}
             conversation={conversation}
             isActive={conversation.id === activeId}
+            isDeleting={deletingIds.includes(conversation.id)}
             onSelect={() => onSelect(conversation.id)}
             onDelete={() => onDelete(conversation.id)}
           />

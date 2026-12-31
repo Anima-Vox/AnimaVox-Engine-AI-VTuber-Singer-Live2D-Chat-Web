@@ -308,10 +308,81 @@ describe('chatStore：出错与重试', () => {
     await store.getState().retry();
     expect(backend.sent).toHaveLength(2);
     expect(store.getState().conversations.map((item) => item.id)).not.toContain(firstId);
-    // 删成功后，原本「还没有回复」的提示要回来，按重试才是重送那句话
-    expect(store.getState().notice).toMatchObject({ reason: 'unanswered', canRetry: true });
+    // 删成功后，原本的提示要回来，再按重试才是重送那句话
+    expect(store.getState().notice).toMatchObject({ reason: 'service_unstable', canRetry: true });
     await store.getState().retry();
     expect(store.getState().messages.map((item) => item.role)).toEqual(['user', 'assistant']);
+  });
+});
+
+describe('chatStore：删除期间', () => {
+  it('删除的提示盖掉「额度用完」后，重试删除（连续失败也一样）不会让那句话变成可以重送', async () => {
+    const { store, backend } = await openStore();
+    await store.getState().send('第一段');
+    const firstId = store.getState().conversationId ?? '';
+    store.getState().startNewConversation();
+    backend.failNext.sendMessage = 'quota_exceeded';
+    await store.getState().send('第二段');
+    const original = store.getState().notice;
+    expect(original).toMatchObject({ reason: 'quota_exceeded', canRetry: false });
+
+    backend.failNext.deleteConversation = 'network';
+    await store.getState().deleteConversation(firstId);
+    backend.failNext.deleteConversation = 'network';
+    await store.getState().retry();
+    expect(store.getState().notice).toMatchObject({ reason: 'network', canRetry: true });
+    await store.getState().retry();
+
+    expect(store.getState().conversations.map((item) => item.id)).not.toContain(firstId);
+    expect(store.getState().notice).toEqual(original);
+    await store.getState().retry();
+    expect(backend.sent).toHaveLength(2);
+  });
+
+  /** 开两个对话，并让删除卡住，直到 release() */
+  async function deletingOne() {
+    const { store, backend } = await openStore();
+    await store.getState().send('甲');
+    const a = store.getState().conversationId ?? '';
+    store.getState().startNewConversation();
+    await store.getState().send('乙');
+    const b = store.getState().conversationId ?? '';
+    const original = backend.api.deleteConversation;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    backend.api.deleteConversation = async (id) => {
+      await held;
+      await original(id);
+    };
+    return { store, a, b, release };
+  }
+
+  it('等删除完成时不能再打开它；完成后列表与画面都清空', async () => {
+    const { store, b, release } = await deletingOne();
+    const deleting = store.getState().deleteConversation(b);
+    expect(store.getState().deletingIds).toEqual([b]);
+    await store.getState().selectConversation(b);
+    expect(store.getState().conversationId).toBeNull();
+
+    release();
+    await deleting;
+    expect(store.getState()).toMatchObject({ conversationId: null, messages: [], deletingIds: [] });
+    expect(store.getState().conversations.map((item) => item.id)).not.toContain(b);
+  });
+
+  it('期间打开了别的对话，或切走角色再切回来：保留打开的那个，不会自动打开正在删的', async () => {
+    const { store, a, b, release } = await deletingOne();
+    const deleting = store.getState().deleteConversation(b);
+    await store.getState().openCharacter('yuchengnuo');
+    await store.getState().openCharacter('lijiaying');
+    // 最近的是正在删的乙，所以打开甲
+    expect(store.getState().conversationId).toBe(a);
+
+    release();
+    await deleting;
+    expect(store.getState().conversationId).toBe(a);
+    expect(store.getState().messages).toHaveLength(2);
+    expect(store.getState().conversations.map((item) => item.id)).toEqual([a]);
   });
 });
 

@@ -118,6 +118,11 @@ function gatedModel() {
   };
 }
 
+/** 让已经送出的请求都跑到「等模型」这一步 */
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 50));
+}
+
 function count(sql: string, ...params: string[]): number {
   return Number((db.prepare(sql).get(...params) as { n: number }).n);
 }
@@ -306,21 +311,21 @@ describe('对话与回复', () => {
     expect(count('SELECT message_count AS n FROM usage_daily')).toBe(1);
   });
 
-  it('同一句话同时送了两次：只留一条回复、只计一次用量', async () => {
+  it('同一句话同时送了两次：只请模型一次、只留一条回复、只计一次用量', async () => {
+    await start({ DAILY_MESSAGE_LIMIT: '1' });
     const { token } = await register();
     const conversation = await newConversation(token);
-    // 两个请求都卡在「等模型」这一步，再一起放行
     const gate = gatedModel();
-    const both = Promise.all([
-      send(token, conversation.id, 'client-msg-0015', '你好'),
-      send(token, conversation.id, 'client-msg-0015', '你好'),
-    ]);
-    await vi.waitFor(() => expect(gate.waiting()).toBe(2));
+    const first = send(token, conversation.id, 'client-msg-0015', '你好');
+    await vi.waitFor(() => expect(gate.waiting()).toBe(1));
+    // 额度只剩这一句，第二个请求也不能被当成超过额度
+    const second = send(token, conversation.id, 'client-msg-0015', '你好');
+    await settle();
+    expect(gate.waiting()).toBe(1);
     gate.release();
 
-    const [first, second] = await both;
-    expect(first.statusCode).toBe(200);
-    expect(second.json().reply.id).toBe(first.json().reply.id);
+    expect((await first).statusCode).toBe(200);
+    expect((await second).json().reply.id).toBe((await first).json().reply.id);
     expect(count('SELECT COUNT(*) AS n FROM messages')).toBe(2);
     expect(count('SELECT message_count AS n FROM usage_daily')).toBe(1);
   });
@@ -407,6 +412,33 @@ describe('对话与回复', () => {
     expect((await send(token, conversation.id, 'client-msg-q005', '你好')).statusCode).toBe(200);
   });
 
+  it('同时送出多句也不能超过每日额度；失败的不占额度', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const gate = gatedModel();
+    const pending = [1, 2, 3, 4, 5].map((index) =>
+      send(token, conversation.id, `client-msg-p00${index}`, '你好'),
+    );
+    await vi.waitFor(() => expect(gate.waiting()).toBeGreaterThanOrEqual(3));
+    await settle();
+    gate.release();
+    const statuses = (await Promise.all(pending)).map((response) => response.statusCode);
+    expect(statuses.sort()).toEqual([200, 200, 200, 429, 429]);
+    expect(count('SELECT message_count AS n FROM usage_daily')).toBe(3);
+
+    // 隔天：模型失败的那几句不占额度，之后仍然可以送满 3 句
+    advance(86_400_000);
+    llm = createMockAdapter();
+    for (const index of [1, 2, 3]) {
+      const failed = await send(token, conversation.id, `client-msg-f00${index}`, '模拟错误');
+      expect(failed.statusCode).toBe(502);
+    }
+    for (const index of [1, 2, 3]) {
+      const sent = await send(token, conversation.id, `client-msg-g00${index}`, '你好');
+      expect(sent.statusCode).toBe(200);
+    }
+  });
+
   it('characterId 必填，而且要和对话的角色一致；不能动别人的对话', async () => {
     const { token } = await register();
     const conversation = await newConversation(token);
@@ -473,6 +505,24 @@ describe('帐号设定与训练同意', () => {
     expect(count('SELECT COUNT(*) AS n FROM messages WHERE training_allowed = 1')).toBe(0);
 
     await send(token, conversation.id, 'client-msg-0011', '还在吗');
+    expect(count('SELECT COUNT(*) AS n FROM messages WHERE training_allowed = 1')).toBe(0);
+  });
+
+  it('等模型回复时撤回同意：迟到的回复也不可用于训练', async () => {
+    const { token } = await register();
+    const conversation = await newConversation(token);
+    const gate = gatedModel();
+    const pending = send(token, conversation.id, 'client-msg-0017', '你好');
+    await vi.waitFor(() => expect(gate.waiting()).toBe(1));
+    await app.inject({
+      method: 'POST',
+      url: '/api/me/consent/withdraw',
+      headers: auth(token),
+    });
+    gate.release();
+
+    expect((await pending).statusCode).toBe(200);
+    expect(count('SELECT COUNT(*) AS n FROM messages')).toBe(2);
     expect(count('SELECT COUNT(*) AS n FROM messages WHERE training_allowed = 1')).toBe(0);
   });
 

@@ -6,11 +6,14 @@ import { BLOCKED_REPLY, createQwenAdapter } from './qwenAdapter';
 import { parseModelReply } from './replyParser';
 
 /** 假的千问接口：按顺序回传预先准备的回应，并记下每次送出的请求 */
-function fakeFetch(responses: { status: number; body: unknown }[]) {
+function fakeFetch(responses: ({ status: number; body: unknown } | Error)[]) {
   const requests: Record<string, unknown>[] = [];
   const impl = (async (_url: string, init: { body: string }) => {
     requests.push(JSON.parse(init.body) as Record<string, unknown>);
     const next = responses.shift() ?? { status: 500, body: 'no more' };
+    if (next instanceof Error) {
+      throw next;
+    }
     const text = typeof next.body === 'string' ? next.body : JSON.stringify(next.body);
     return { status: next.status, text: async () => text };
   }) as unknown as typeof fetch;
@@ -32,7 +35,7 @@ function ok(content: string) {
   };
 }
 
-function setup(responses: { status: number; body: unknown }[]) {
+function setup(responses: ({ status: number; body: unknown } | Error)[]) {
   const dir = mkdtempSync(path.join(tmpdir(), 'persona-'));
   writeFileSync(path.join(dir, 'jiayin.txt'), '你是佳尹。\n═══ 长期记忆 ═══\n{{MEMORY}}\n');
   const fetcher = fakeFetch(responses);
@@ -134,6 +137,51 @@ describe('千问适配器', () => {
     });
     expect(log.includes('今天好累')).toBe(false);
     expect(log.includes('test-key')).toBe(false);
+  });
+
+  it('失败时日志只记代号：平台把原话写在错误里，也不会写进日志', async () => {
+    const echoed = setup([
+      {
+        status: 422,
+        body: { error: { code: 'InvalidParameter', message: 'bad input: 今天好累' } },
+      },
+    ]);
+    await expect(echoed.adapter.reply(input, new AbortController().signal)).rejects.toMatchObject({
+      code: 'MODEL_UNAVAILABLE',
+    });
+    const httpLog = readFileSync(echoed.logPath, 'utf8');
+    expect(httpLog.includes('今天好累')).toBe(false);
+    expect(JSON.parse(httpLog)).toMatchObject({
+      ok: false,
+      http_status: 422,
+      error: 'http_error',
+      error_code: 'InvalidParameter',
+    });
+
+    // 两次都连不上，例外讯息里带着原话
+    const cause = Object.assign(new Error('x'), { code: 'ECONNREFUSED' });
+    const refused = setup([
+      new Error('今天好累', { cause }),
+      new Error('failed while sending 今天好累', { cause }),
+    ]);
+    await expect(refused.adapter.reply(input, new AbortController().signal)).rejects.toMatchObject({
+      code: 'MODEL_UNAVAILABLE',
+    });
+    const networkLog = readFileSync(refused.logPath, 'utf8');
+    expect(networkLog.includes('今天好累')).toBe(false);
+    expect(JSON.parse(networkLog)).toMatchObject({
+      ok: false,
+      error: 'network',
+      error_code: 'ECONNREFUSED',
+      attempts: 2,
+    });
+
+    // 代号的栏位里放了一句话：不像代号，不记
+    const odd = setup([{ status: 400, body: { error: { code: '今天好累 今天好累' } } }]);
+    await expect(odd.adapter.reply(input, new AbortController().signal)).rejects.toMatchObject({
+      code: 'MODEL_UNAVAILABLE',
+    });
+    expect(JSON.parse(readFileSync(odd.logPath, 'utf8'))).toMatchObject({ error_code: null });
   });
 });
 

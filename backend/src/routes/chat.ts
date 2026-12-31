@@ -1,4 +1,10 @@
-import { SendMessageRequestSchema, type Conversation, type SendMessageResponse } from '@shared';
+import {
+  SendMessageRequestSchema,
+  SendMessageResponseSchema,
+  type Conversation,
+  type Message,
+  type SendMessageResponse,
+} from '@shared';
 import type { FastifyPluginAsync } from 'fastify';
 import { assertCharacter, type CharacterId } from '../characters';
 import { parseBody, requireUser, type AppDeps } from '../context';
@@ -6,6 +12,7 @@ import { ApiError, invalidInput, notFound } from '../errors';
 import type { LlmInput, ModelReply } from '../services/llm/types';
 import {
   addUsage,
+  contextFor,
   countUserMessages,
   findConversation,
   findMessage,
@@ -13,7 +20,6 @@ import {
   findUserById,
   insertReply,
   insertUserMessage,
-  recentMessages,
   touchConversation,
   usageToday,
   type StoredUser,
@@ -24,22 +30,38 @@ function dayKey(date: Date): string {
   return new Date(date.getTime() + 8 * 3600_000).toISOString().slice(0, 10);
 }
 
+/** 一个用户正在等回复的句子：clientMessageId → 算在哪一天的额度，以及那一次处理 */
+type Waiting = Map<string, { day: string; done: Promise<void> }>;
+
+/** 回传前照接口约定检查一次：谁说的话不会放错栏位，不合法的情绪、动作、表情换成默认值 */
+function respond(
+  conversation: Conversation,
+  userMessage: Message,
+  reply: Message,
+): SendMessageResponse {
+  return SendMessageResponseSchema.parse({ conversation, userMessage, reply });
+}
+
 /** POST /api/chat：送出一句话，拿到角色的回复（接口约定 v1 第四、五、六节） */
 export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
   const { db, env, llm } = deps;
 
   /**
-   * 正在等模型回复的句子：用户 id →（clientMessageId → 那一次处理）。
+   * 每个用户正在等模型回复的句子。
    * 用来预留额度，并让同时送来的同一句话共用一次模型调用。后端只跑一个进程，放在内存里就够。
    */
-  const inFlight = new Map<string, Map<string, Promise<void>>>();
+  const inFlight = new Map<string, Waiting>();
 
   /** 请模型回复。等太久回 SERVICE_UNSTABLE；其他失败一律回 MODEL_UNAVAILABLE */
   async function askModel(input: LlmInput): Promise<ModelReply> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), env.LLM_TIMEOUT_MS);
     try {
-      return await llm.reply(input, controller.signal);
+      const reply = await llm.reply(input, controller.signal);
+      if (!reply.text.trim()) {
+        throw new ApiError('MODEL_UNAVAILABLE', '模型没有回出文字');
+      }
+      return reply;
     } catch (error) {
       if (controller.signal.aborted) {
         throw new ApiError('SERVICE_UNSTABLE', '等待模型回复超时');
@@ -58,7 +80,12 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
     day: string,
   ): Promise<void> {
     /* ---------- 6. 带上最近的对话，请模型回复 ---------- */
-    const history = recentMessages(db, user.id, conversation.id, env.CONTEXT_WINDOW);
+    const history = contextFor(db, {
+      userId: user.id,
+      conversationId: conversation.id,
+      userMessageId,
+      limit: env.CONTEXT_WINDOW,
+    });
     const reply = await askModel({
       characterId: conversation.characterId as CharacterId,
       username: user.username,
@@ -115,10 +142,13 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
         if (userMessage.conversationId !== conversation.id || userMessage.role !== 'user') {
           throw invalidInput('clientMessageId 已经用在别的消息上', 'clientMessageId');
         }
+        if (userMessage.content !== input.content) {
+          throw invalidInput('同一个 clientMessageId 的内容和上次不同', 'clientMessageId');
+        }
         // 送过、也已经有回复：把原本的回复再回一次，不重新产生
         const existingReply = findReplyTo(db, user.id, userMessage.id);
         if (existingReply) {
-          return { conversation, userMessage, reply: existingReply };
+          return respond(conversation, userMessage, existingReply);
         }
         // 送过、但还没有回复（上次失败）：继续往下重新请模型回复，这就是「重试」
       }
@@ -126,9 +156,11 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
       /* ---------- 4. 今天的额度还有吗？正在等回复的句子也先占着，同时送出多句才不会超过 ---------- */
       const now = new Date();
       const day = dayKey(now);
-      const waiting = inFlight.get(user.id) ?? new Map<string, Promise<void>>();
-      let answering = waiting.get(input.clientMessageId);
-      if (!answering && usageToday(db, user.id, day) + waiting.size >= env.DAILY_MESSAGE_LIMIT) {
+      const waiting: Waiting = inFlight.get(user.id) ?? new Map();
+      let answering = waiting.get(input.clientMessageId)?.done;
+      // 只算今天送出的：跨过零点时，昨天还在等的那句仍算昨天的额度
+      const reserved = [...waiting.values()].filter((item) => item.day === day).length;
+      if (!answering && usageToday(db, user.id, day) + reserved >= env.DAILY_MESSAGE_LIMIT) {
         throw new ApiError('QUOTA_EXCEEDED', '今天的对话额度已经用完');
       }
 
@@ -161,17 +193,17 @@ export function chatRoutes(deps: AppDeps): FastifyPluginAsync {
             inFlight.delete(user.id);
           }
         });
-        waiting.set(input.clientMessageId, answering);
+        waiting.set(input.clientMessageId, { day, done: answering });
         inFlight.set(user.id, waiting);
       }
       await answering;
 
       /* ---------- 8. 回传：最新的对话资料（标题、时间）、用户这句话、角色的回复 ---------- */
-      return {
-        conversation: findConversation(db, user.id, conversation.id)!,
+      return respond(
+        findConversation(db, user.id, conversation.id)!,
         userMessage,
-        reply: findReplyTo(db, user.id, userMessage.id)!,
-      };
+        findReplyTo(db, user.id, userMessage.id)!,
+      );
     });
   };
 }

@@ -1,3 +1,4 @@
+import { ACTIONS, EMOTIONS, EXPRESSIONS } from '@shared';
 import type { ModelReply } from './types';
 
 /**
@@ -10,19 +11,6 @@ import type { ModelReply } from './types';
  * 4. 最后只从文字里捞出 "text": "…" 的内容，其余三项用默认值。
  * 取值不在清单里的情绪、动作、表情，一律换成默认值（项目规格说明书 3.3）。
  */
-
-/** 三项的合法取值（与 Jayin_Li_Prompt.txt 第十一节一致） */
-export const EMOTIONS = [
-  'happy',
-  'surprised',
-  'sad',
-  'angry',
-  'shy',
-  'playful',
-  'neutral',
-] as const;
-export const ACTIONS = ['greeting', 'wave', 'nod', 'shake', 'head_tilt', 'idle'] as const;
-export const EXPRESSIONS = ['smile', 'frown', 'surprise', 'blush', 'neutral'] as const;
 
 /** 缺栏位或取值不合法时的默认值 */
 export const DEFAULT_REPLY_FIELDS = {

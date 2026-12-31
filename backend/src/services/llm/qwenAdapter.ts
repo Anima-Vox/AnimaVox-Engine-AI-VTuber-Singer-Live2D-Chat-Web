@@ -14,8 +14,8 @@ import type { LlmAdapter, LlmInput, ModelReply } from './types';
  *   enable_thinking = true、reasoning_effort = low、非流式。
  * 人设直接读 Jayin_Li_Prompt.txt（与盲测同一份，SHA-256 b73dfe0c…），{{MEMORY}} 在 Phase 1 换成空字符串。
  *
- * 每次调用都在 LLM_CALL_LOG 追加一行 JSON（模型名、人设哈希、参数、用量、耗时、解析方式），
- * 不写对话内容（对话已经在数据库里）。模型被平台原地升级时，靠这份日志对照前后差异。
+ * 每次调用都在 LLM_CALL_LOG 追加一行 JSON（模型名、人设哈希、参数、用量、耗时、解析方式、错误代号），
+ * 不论成功或失败都不写对话内容（对话已经在数据库里）。模型被平台原地升级时，靠这份日志对照前后差异。
  */
 
 export interface QwenAdapterOptions {
@@ -69,6 +69,30 @@ function safeUsername(username: string): string {
 
 function isBlocked(status: number, body: string): boolean {
   return status === 400 && /inspection|inappropriate/i.test(body);
+}
+
+/**
+ * 调用日志只记错误的「代号」，不记平台回传的正文或例外讯息：那些文字可能原样带着用户说的话。
+ * 只收英文字母、数字与 . _ - 组成的短代号，例如 InvalidApiKey、ECONNREFUSED；其他一律不记。
+ */
+function safeCode(value: unknown): string | null {
+  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9._-]{0,59}$/.test(value) ? value : null;
+}
+
+/** 平台错误回应里的代号：{ error: { code } } 或 { code } */
+function upstreamCode(body: string): string | null {
+  try {
+    const data = JSON.parse(body) as { code?: unknown; error?: { code?: unknown } } | null;
+    return safeCode(data?.error?.code ?? data?.code);
+  } catch {
+    return null;
+  }
+}
+
+/** 网络例外的代号；fetch 会把真正的原因放在 cause 里 */
+function networkCode(error: unknown): string | null {
+  const { code, cause } = (error ?? {}) as { code?: unknown; cause?: { code?: unknown } };
+  return safeCode(cause?.code ?? code);
 }
 
 function isTransient(status: number): boolean {
@@ -196,13 +220,12 @@ export function createQwenAdapter(options: QwenAdapterOptions): LlmAdapter & {
       /* ---------- 送出；网络错误、429、5xx 自动重试一次 ---------- */
       let result: { status: number; text: string } | null = null;
       let attempts = 0;
-      let lastError = '';
+      let lastErrorCode: string | null = null;
       while (attempts < 2) {
         attempts += 1;
         try {
           result = await callOnce(body, signal);
           if (isTransient(result.status) && attempts < 2 && !signal.aborted) {
-            lastError = `HTTP ${result.status}`;
             await new Promise((resolve) => setTimeout(resolve, 800));
             continue;
           }
@@ -218,7 +241,7 @@ export function createQwenAdapter(options: QwenAdapterOptions): LlmAdapter & {
             });
             throw error;
           }
-          lastError = error instanceof Error ? error.message : String(error);
+          lastErrorCode = networkCode(error);
           result = null;
           if (attempts < 2) {
             await new Promise((resolve) => setTimeout(resolve, 800));
@@ -230,7 +253,8 @@ export function createQwenAdapter(options: QwenAdapterOptions): LlmAdapter & {
         writeLog({
           ...base,
           ok: false,
-          error: `network: ${lastError}`,
+          error: 'network',
+          error_code: lastErrorCode,
           attempts,
           latency_ms: Date.now() - started,
         });
@@ -255,7 +279,8 @@ export function createQwenAdapter(options: QwenAdapterOptions): LlmAdapter & {
           ...base,
           ok: false,
           http_status: result.status,
-          error: result.text.slice(0, 300),
+          error: 'http_error',
+          error_code: upstreamCode(result.text),
           attempts,
           latency_ms: Date.now() - started,
         });
